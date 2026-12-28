@@ -494,11 +494,23 @@ function buildWebDavVersionFilePath(fileName: string) {
 }
 
 function getWebDavVersionSeqFromFile(fileName: string) {
-  const match = fileName.match(/^bookmark-(\d+)\.json$/)
+  const match = fileName.match(/^bookmark-(\d+)(?:-[a-z0-9]+)?\.json$/)
   if (!match)
     return undefined
   const value = Number(match[1])
   return Number.isFinite(value) ? value : undefined
+}
+
+function randomWebDavHex4() {
+  const bytes = new Uint8Array(2)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  }
+  else {
+    bytes[0] = Math.floor(Math.random() * 256)
+    bytes[1] = Math.floor(Math.random() * 256)
+  }
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
 
 function getNextWebDavVersionSeq(entries: WebDavVersionEntry[]) {
@@ -688,18 +700,37 @@ async function applyWebDavDownload(
   root: browser.bookmarks.BookmarkTreeNode,
   localNodes: SyncNode[],
 ) {
-  const mergedNodes = mergeNodeLists(localNodes, remoteNodes)
+  const stored = await browser.storage.local.get(['backup-hash-webdav'])
+  const lastSyncedHash = typeof stored['backup-hash-webdav'] === 'string' ? stored['backup-hash-webdav'] : ''
+  const localHash = await computeContentHash(localNodes)
+  const remoteHash = await computeContentHash(remoteNodes)
 
-  const index = await buildLocalIndex(root)
-  await ensureLocalEntries(root.id, index, mergedNodes)
+  let nextNodes: SyncNode[]
+  if (localHash === remoteHash) {
+    nextNodes = localNodes
+  }
+  else if (lastSyncedHash && localHash === lastSyncedHash) {
+    // Only remote changed since last sync: replace local with remote so deletions propagate cleanly.
+    nextNodes = remoteNodes
+    await clearLocalBookmarks(root)
+    const index = await buildLocalIndex(root)
+    await ensureLocalEntries(root.id, index, nextNodes)
+  }
+  else {
+    nextNodes = mergeNodeLists(localNodes, remoteNodes)
+    const index = await buildLocalIndex(root)
+    await ensureLocalEntries(root.id, index, nextNodes)
+  }
 
-  const mergedCount = countBookmarks(mergedNodes)
-  const summary = `成功同步 ${mergedCount} 条书签`
+  const nextHash = await computeContentHash(nextNodes)
+  const mergedCount = countBookmarks(nextNodes)
+  const summary = localHash === remoteHash ? `已是最新（${mergedCount} 条）` : `成功同步 ${mergedCount} 条书签`
   const timestamp = new Date().toISOString()
 
   await browser.storage.local.set({
     'webdav-last-sync': timestamp,
     'webdav-last-sync-summary': summary,
+    'backup-hash-webdav': nextHash,
   })
 
   return {
@@ -754,16 +785,23 @@ async function updateWebDavFile(url: string, username: string | undefined, passw
   return { ok: true }
 }
 
-async function updateWebDavRawFile(url: string, content: string, username: string | undefined, password: string | undefined) {
+async function updateWebDavRawFile(url: string, content: string, username: string | undefined, password: string | undefined, ifMatch?: string, ifNoneMatch?: string) {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...buildWebDavAuthHeaders(username, password),
+  }
+  if (ifMatch)
+    headers['If-Match'] = ifMatch
+  if (ifNoneMatch)
+    headers['If-None-Match'] = ifNoneMatch
   const response = await fetch(url, {
     method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      ...buildWebDavAuthHeaders(username, password),
-    },
+    headers,
     body: content,
   })
 
+  if (response.status === 412)
+    return { ok: false, preconditionFailed: true, error: 'WebDAV 文件已被其他端更新，请重试' }
   if (response.status === 401 || response.status === 403)
     return { ok: false, error: 'WebDAV 认证失败，请检查账号或密码' }
   if (response.status === 404)
@@ -799,12 +837,13 @@ async function loadWebDavVersionsIndex(baseUrl: string, username: string | undef
   })
 
   if (response.status === 404)
-    return { ok: true, entries: [] as WebDavVersionEntry[] }
+    return { ok: true, entries: [] as WebDavVersionEntry[], etag: undefined as string | undefined }
   if (response.status === 401 || response.status === 403)
     return { ok: false, error: 'WebDAV 认证失败，请检查账号或密码' }
   if (!response.ok)
     return { ok: false, error: 'WebDAV 版本索引读取失败' }
 
+  const etag = response.headers.get('ETag')?.trim() || undefined
   let content = ''
   try {
     content = await readWebDavResponseText(response)
@@ -817,20 +856,20 @@ async function loadWebDavVersionsIndex(baseUrl: string, username: string | undef
     if (!Array.isArray(parsed))
       return { ok: false, error: 'WebDAV 版本索引格式错误' }
     const entries = parsed.filter(item => item && typeof item.file === 'string' && typeof item.timestamp === 'string')
-    return { ok: true, entries }
+    return { ok: true, entries, etag }
   }
   catch {
     return { ok: false, error: 'WebDAV 版本索引解析失败' }
   }
 }
 
-async function saveWebDavVersionsIndex(baseUrl: string, username: string | undefined, password: string | undefined, entries: WebDavVersionEntry[]) {
+async function saveWebDavVersionsIndex(baseUrl: string, username: string | undefined, password: string | undefined, entries: WebDavVersionEntry[], ifMatch?: string, ifNoneMatch?: string) {
   const indexPath = buildWebDavVersionsIndexPath()
   const ensureResult = await ensureWebDavDirectories(baseUrl, indexPath, username, password)
   if (!ensureResult.ok)
     return ensureResult
   const indexUrl = buildWebDavFileUrl(baseUrl, indexPath)
-  return await updateWebDavRawFile(indexUrl, `${JSON.stringify(entries)}\n`, username, password)
+  return await updateWebDavRawFile(indexUrl, `${JSON.stringify(entries)}\n`, username, password, ifMatch, ifNoneMatch)
 }
 
 async function saveWebDavVersionSnapshot(
@@ -842,12 +881,13 @@ async function saveWebDavVersionSnapshot(
 ) {
   const timestamp = new Date().toISOString()
   const count = explicitCount ?? countBookmarksFromPayloadText(content)
-  const indexResult = await loadWebDavVersionsIndex(baseUrl, username, password)
+  let indexResult = await loadWebDavVersionsIndex(baseUrl, username, password)
   if (!indexResult.ok) {
     return indexResult
   }
   const nextSeq = getNextWebDavVersionSeq(indexResult.entries)
-  const fileName = `bookmark-${nextSeq}.json`
+  // 不可变唯一文件名，防止多端并发推送相互覆盖
+  const fileName = `bookmark-${nextSeq}-${randomWebDavHex4()}.json`
   const versionPath = buildWebDavVersionFilePath(fileName)
   const ensureResult = await ensureWebDavDirectories(baseUrl, versionPath, username, password)
   if (!ensureResult.ok)
@@ -857,11 +897,22 @@ async function saveWebDavVersionSnapshot(
   if (!writeResult.ok)
     return writeResult
 
-  const nextEntries = [{ file: fileName, timestamp, count, seq: nextSeq }, ...indexResult.entries]
-  const trimmed = nextEntries.slice(0, 50)
-  const saveResult = await saveWebDavVersionsIndex(baseUrl, username, password, trimmed)
-  if (!saveResult.ok)
-    return saveResult
+  const entry: WebDavVersionEntry = { file: fileName, timestamp, count, seq: nextSeq }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt > 0) {
+      indexResult = await loadWebDavVersionsIndex(baseUrl, username, password)
+      if (!indexResult.ok)
+        return indexResult
+    }
+    const dedup = [entry, ...indexResult.entries.filter(item => item.file !== entry.file)]
+    const trimmed = dedup.slice(0, 50)
+    const ifNoneMatch = indexResult.etag ? undefined : '*'
+    const saveResult = await saveWebDavVersionsIndex(baseUrl, username, password, trimmed, indexResult.etag, ifNoneMatch)
+    if (saveResult.ok)
+      return { ok: true }
+    if (!saveResult.preconditionFailed || attempt === 4)
+      return saveResult
+  }
 
   return { ok: true }
 }
@@ -1781,6 +1832,7 @@ async function performSync(mode: 'upload' | 'download', explicitLogMode?: SyncLo
           'webdav-last-sync': timestamp,
           'webdav-last-sync-summary': summary,
           'webdav-last-sync-folders': selectedFolderIds || [],
+          'backup-hash-webdav': localContentHash,
         })
 
         if (mode === 'upload' && concurrentSync) {
@@ -2785,8 +2837,47 @@ onMessage('get-bookmark-stats', async () => {
   return { ok: true, stats: { bookmarks, folders } }
 })
 
+interface CanonicalNode {
+  c?: CanonicalNode[]
+  k: 'b' | 'f'
+  t: string
+  u?: string
+}
+
+function canonicalizeNodes(nodes: SyncNode[]): CanonicalNode[] {
+  const out: CanonicalNode[] = []
+  for (const n of nodes) {
+    if (n.url) {
+      out.push({
+        k: 'b',
+        t: (n.title || '').trim(),
+        u: n.url.trim(),
+      })
+    }
+    else {
+      out.push({
+        c: canonicalizeNodes(n.children || []),
+        k: 'f',
+        t: (n.title || '').trim(),
+      })
+    }
+  }
+  out.sort((a, b) => {
+    if (a.k !== b.k)
+      return a.k < b.k ? -1 : 1
+    if (a.t !== b.t)
+      return a.t < b.t ? -1 : 1
+    const au = a.u || ''
+    const bu = b.u || ''
+    if (au !== bu)
+      return au < bu ? -1 : 1
+    return 0
+  })
+  return out
+}
+
 async function computeContentHash(nodes: SyncNode[]): Promise<string> {
-  const str = JSON.stringify(nodes)
+  const str = JSON.stringify(canonicalizeNodes(nodes))
   const msgBuffer = new TextEncoder().encode(str)
   const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer)
   const hashArray = Array.from(new Uint8Array(hashBuffer))

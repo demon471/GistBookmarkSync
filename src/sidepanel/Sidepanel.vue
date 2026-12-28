@@ -916,7 +916,7 @@ function parseWebdavVersionLabel(item: { file: string, timestamp: string }) {
 function formatWebdavFileLabel(item: { file: string, seq?: number }) {
   if (typeof item.seq === 'number')
     return `bookmark #${item.seq}`
-  const match = item.file.match(/^bookmark-(\d+)\.json$/)
+  const match = item.file.match(/^bookmark-(\d+)(?:-[a-z0-9]+)?\.json$/)
   if (match)
     return `bookmark #${match[1]}`
   if (item.file.endsWith('.json'))
